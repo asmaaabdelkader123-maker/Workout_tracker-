@@ -326,9 +326,14 @@
     </main>
   </section>
 
+  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
   <script>
-    const STORAGE_KEY = 'coach_aw_private_v1';
-    const COACH_CODE = 'COACH2026';
+    // ====== EDIT THESE TWO LINES ======
+    const SUPABASE_URL = 'https://YOUR-PROJECT.supabase.co';
+    const SUPABASE_KEY = 'YOUR_PUBLISHABLE_KEY';
+    // ==================================
+    const db = supabase.createClient(SUPABASE_URL, SUPABASE_KEY);
+    let accessCode = '';
     const WHATSAPP_PHONE = '201146347343';
     const WEEK_LABELS = ['س', 'ح', 'ن', 'ث', 'ر', 'خ', 'ج'];
 
@@ -383,28 +388,22 @@
       ];
     }
 
-    function getDefaultClients() {
-      return [
-        { id: 'c1', name: 'أحمد محمد', code: 'PPL101', package: 'المحترف (3 شهور)', splitName: 'Push / Pull / Legs', note: 'ركز على التحكم في النزول وزيادة المياه.', week: [true, true, true, false, false, false, false], water: 2.0, diet: 70, days: createTemplateDays('ppl') },
-        { id: 'c2', name: 'يوسف علي', code: 'ARN202', package: 'النخبة (6 شهور)', splitName: 'Arnold Split', note: 'أداء ممتاز، حافظ على الاستمرارية.', week: [true, true, false, true, false, false, false], water: 2.5, diet: 100, days: createTemplateDays('arnold') },
-        { id: 'c3', name: 'كريم حسن', code: 'UL303', package: 'البداية (شهر)', splitName: 'Upper / Lower', note: 'بداية قوية، التزم بـ 3-4 أيام تمرين.', week: [true, false, true, false, false, false, false], water: 1.5, diet: 50, days: createTemplateDays('ul') }
-      ];
+    async function saveData() {
+      const c = clients.find(x => x.id === (activeClientId || editingClientId));
+      if (!c) return;
+      const { error } = await db.rpc('save_client', { p_code: accessCode, p_client: c });
+      if (error) showToast('فشل الحفظ');
     }
 
-    function saveData() {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(clients));
+    // strip HTML characters so stored text can't inject code into the page
+    function clean(obj) {
+      return JSON.parse(JSON.stringify(obj), (k, v) =>
+        typeof v === 'string' ? v.replace(/[<>"']/g, '') : v);
     }
 
-    function loadData() {
-      try {
-        const raw = localStorage.getItem(STORAGE_KEY);
-        if (raw) {
-          const parsed = JSON.parse(raw);
-          if (Array.isArray(parsed) && parsed.length) { clients = parsed; return; }
-        }
-      } catch (e) {}
-      clients = getDefaultClients();
-      saveData();
+    function newCode() {
+      const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+      return Array.from(crypto.getRandomValues(new Uint8Array(8)), n => chars[n % chars.length]).join('');
     }
 
     function showView(id) {
@@ -431,6 +430,8 @@
     }
 
     function renderCoachDashboard() {
+      const codeInput = document.getElementById('new-client-code');
+      if (!codeInput.value) codeInput.value = newCode();
       document.getElementById('stat-clients-count').textContent = clients.length;
       const avgWeek = clients.length ? Math.round(clients.reduce((a, c) => a + calcWeekPct(c), 0) / clients.length) : 0;
       const avgDiet = clients.length ? Math.round(clients.reduce((a, c) => a + (Number(c.diet) || 0), 0) / clients.length) : 0;
@@ -482,10 +483,14 @@
 
       list.querySelectorAll('[data-del]').forEach(btn => {
         btn.addEventListener('click', () => {
-          clients = clients.filter(x => x.id !== btn.getAttribute('data-del'));
-          saveData();
-          renderCoachDashboard();
-          showToast('تم حذف المتدرب');
+          const id = btn.getAttribute('data-del');
+          if (!confirm('حذف المتدرب؟')) return;
+          db.rpc('delete_client', { p_code: accessCode, p_id: id }).then(({ error }) => {
+            if (error) { showToast('فشل الحذف'); return; }
+            clients = clients.filter(x => x.id !== id);
+            renderCoachDashboard();
+            showToast('تم حذف المتدرب');
+          });
         });
       });
     }
@@ -722,30 +727,30 @@
       this.textContent = inp.type === 'password' ? 'إظهار' : 'إخفاء';
     });
 
-    document.getElementById('login-form').addEventListener('submit', e => {
+    document.getElementById('login-form').addEventListener('submit', async e => {
       e.preventDefault();
       const code = document.getElementById('access-code-input').value.trim().toUpperCase();
       const err = document.getElementById('login-error');
+      const { data, error } = await db.rpc('login', { p_code: code });
+      if (error) { showToast('تعذر الاتصال، حاول مرة أخرى'); return; }
+      if (!data) { err.classList.remove('hidden'); return; }
+      err.classList.add('hidden');
+      accessCode = code;
+      clients = clean(data.clients);
 
-      if (code === COACH_CODE) {
-        err.classList.add('hidden');
+      if (data.role === 'coach') {
         renderCoachDashboard();
         showView('coach-dashboard-view');
         return;
       }
-      const found = clients.find(c => c.code.toUpperCase() === code);
-      if (found) {
-        err.classList.add('hidden');
-        activeClientId = found.id;
-        activeClientDayId = null;
-        document.getElementById('welcome-name').textContent = found.name;
-        document.getElementById('welcome-package').textContent = found.package;
-        document.getElementById('welcome-split').textContent = found.splitName;
-        document.getElementById('welcome-note').textContent = found.note || 'مستعد لتمرين النهارده؟';
-        showView('client-welcome-view');
-        return;
-      }
-      err.classList.remove('hidden');
+      const c = clients[0];
+      activeClientId = c.id;
+      activeClientDayId = null;
+      document.getElementById('welcome-name').textContent = c.name;
+      document.getElementById('welcome-package').textContent = c.package;
+      document.getElementById('welcome-split').textContent = c.splitName;
+      document.getElementById('welcome-note').textContent = c.note || 'مستعد لتمرين النهارده؟';
+      showView('client-welcome-view');
     });
 
     document.getElementById('enter-client-app-btn').addEventListener('click', () => {
@@ -755,7 +760,7 @@
 
     document.querySelectorAll('.logout-btn').forEach(btn => {
       btn.addEventListener('click', () => {
-        activeClientId = null; editingClientId = null;
+        activeClientId = null; editingClientId = null; clients = []; accessCode = '';
         const inp = document.getElementById('access-code-input');
         inp.value = ''; inp.type = 'password';
         document.getElementById('toggle-code-visibility').textContent = 'إظهار';
@@ -788,10 +793,13 @@
       const pkg = document.getElementById('new-client-package').value;
       const tpl = document.getElementById('new-client-template').value;
       if (!name || !code) return;
+      if (code.length < 6) { showToast('الكود لازم 6 حروف على الأقل'); return; }
+      if (clients.some(x => x.code.toUpperCase() === code)) { showToast('هذا الكود مستخدم'); return; }
       const splitMap = { ppl: 'Push / Pull / Legs', arnold: 'Arnold Split', ul: 'Upper / Lower', empty: 'مخصص' };
       const nc = { id: uid('c'), name, code, package: pkg, splitName: splitMap[tpl] || 'مخصص', note: '', week: [false, false, false, false, false, false, false], water: 0, diet: 0, days: createTemplateDays(tpl) };
-      clients.push(nc); saveData(); this.reset();
-      editingClientId = nc.id; renderBuilder(); showView('coach-builder-view');
+      clients.push(nc); editingClientId = nc.id;
+      saveData(); this.reset();
+      renderBuilder(); showView('coach-builder-view');
     });
 
     document.getElementById('save-client-profile-btn').addEventListener('click', () => {
@@ -815,7 +823,6 @@
       renderCoachDashboard(); showView('coach-dashboard-view');
     });
 
-    loadData();
     updateTimerUI();
     showView('login-view');
   </script>
