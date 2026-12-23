@@ -554,11 +554,15 @@
     </div>
   </div>
 
+  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
   <script>
-    const STORAGE_KEY = 'coach_aw_system_v3';
-    const COACH_CODE_KEY = 'coach_aw_admin_code_v1';
-    const REMINDER_TIME_KEY = 'coach_aw_reminder_time_v1';
-    const DEFAULT_COACH_CODE = 'COACH2026';
+    const SUPABASE_URL = 'https://nsqykcevxjkrasdeqolo.supabase.co';
+    const SUPABASE_KEY = 'sb_publishable_eZMLX_kZHb2CNtkZtf0wnA_7u2btrj8';
+    const db = supabase.createClient(SUPABASE_URL, SUPABASE_KEY);
+    let accessCode = '';
+    let reminderTime = '20:00';
+    let saved = {};                      // what the database currently holds
+    let saveQueue = Promise.resolve();   // keeps saves in order
     const COACH_WHATSAPP_PHONE = '201146347343';
     const WEEK_LABELS = ['س', 'ح', 'ن', 'ث', 'ر', 'خ', 'ج'];
     const SUB_TYPE_LABELS = { both: 'دايت + تمرين', diet: 'دايت فقط', workout: 'تمرين فقط' };
@@ -592,12 +596,7 @@
       d.setDate(d.getDate() + offsetDays);
       return d.toISOString().slice(0, 10);
     }
-    function getCoachCode() {
-      return (localStorage.getItem(COACH_CODE_KEY) || DEFAULT_COACH_CODE).toUpperCase();
-    }
-    function getReminderTime() {
-      return localStorage.getItem(REMINDER_TIME_KEY) || '20:00';
-    }
+    function getReminderTime() { return reminderTime; }
     function normalizePhone(raw) {
       return String(raw || '').replace(/\D/g, '') || COACH_WHATSAPP_PHONE;
     }
@@ -724,18 +723,54 @@
       ];
     }
 
-    function saveData() { localStorage.setItem(STORAGE_KEY, JSON.stringify(clients)); }
-    function loadData() {
-      try {
-        const raw = localStorage.getItem(STORAGE_KEY);
-        if (raw) {
-          const parsed = JSON.parse(raw);
-          if (Array.isArray(parsed) && parsed.length) { clients = parsed; return; }
+    // Sends only the records that changed (and, for the coach, deletions)
+    function saveData() {
+      const code = accessCode, role = sessionRole;
+      const now = {};
+      clients.forEach(c => { now[c.id] = JSON.stringify(c); });
+      saveQueue = saveQueue.then(async () => {
+        if (!code || code !== accessCode) return;
+        for (const id in now) {
+          if (saved[id] === now[id]) continue;
+          const { error } = await db.rpc('save_client', { p_code: code, p_client: JSON.parse(now[id]) });
+          if (error) showToast('فشل الحفظ'); else saved[id] = now[id];
         }
-      } catch (e) {}
-      clients = getDefaultClients();
-      saveData();
+        if (role !== 'coach') return;
+        for (const id of Object.keys(saved)) {
+          if (id in now) continue;
+          const { error } = await db.rpc('delete_client', { p_code: code, p_id: id });
+          if (error) showToast('فشل الحذف'); else delete saved[id];
+        }
+      }).catch(() => showToast('فشل الحفظ'));
     }
+
+    // Returns 'coach', 'client', null (wrong code) or 'error'
+    async function loadData(code) {
+      await saveQueue;
+      const { data, error } = await db.rpc('login', { p_code: code });
+      if (error) return 'error';
+      if (!data) return null;
+      // strip HTML characters so stored text can't inject code into the page
+      clients = JSON.parse(JSON.stringify(data.clients), (k, v) =>
+        typeof v === 'string' ? v.replace(/[<>"']/g, '') : v);
+      reminderTime = data.reminder || '20:00';
+      accessCode = code;
+      saved = {};
+      clients.forEach(c => { saved[c.id] = JSON.stringify(c); });
+      return data.role;
+    }
+
+    // Pick up changes made on other devices when the page is opened again
+    window.addEventListener('focus', async () => {
+      if (!sessionRole) return;
+      const visible = id => !document.getElementById(id).classList.contains('hidden');
+      const onDashboard = visible('coach-dashboard-view'), onClientApp = visible('client-view');
+      if (!onDashboard && !onClientApp) return;
+      if (document.activeElement && ['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement.tagName)) return;
+      const role = await loadData(accessCode);
+      if (role !== sessionRole) return;
+      if (onDashboard) renderCoachDashboard(); else renderClientApp();
+    });
 
     function applyDailyMidnightResetIfNeeded(client) {
       const today = todayISO();
@@ -1343,19 +1378,23 @@
       this.textContent = inp.type === 'password' ? 'إظهار' : 'إخفاء';
     });
 
-    document.getElementById('login-form').addEventListener('submit', e => {
+    document.getElementById('login-form').addEventListener('submit', async e => {
       e.preventDefault();
       const code = document.getElementById('access-code-input').value.trim().toUpperCase();
       const err = document.getElementById('login-error');
 
-      if (code === getCoachCode()) {
+      const role = await loadData(code);
+      if (role === 'error') { showToast('تعذر الاتصال، حاول مرة أخرى'); return; }
+
+      if (role === 'coach') {
         sessionRole = 'coach'; sessionClientId = null;
+        if (!clients.length) { clients = getDefaultClients(); saveData(); }
         err.classList.add('hidden');
         renderCoachDashboard(); showView('coach-dashboard-view');
         return;
       }
 
-      const found = clients.find(c => c.code.toUpperCase() === code);
+      const found = role === 'client' ? clients[0] : null;
       if (found) {
         sessionRole = 'client'; sessionClientId = found.id;
         activeClientTab = null;
@@ -1399,6 +1438,7 @@
     document.querySelectorAll('.logout-btn').forEach(btn => btn.addEventListener('click', () => {
       sessionRole = null; sessionClientId = null; editingClientId = null; activeClientTab = null;
       closeCoachModals();
+      clients = []; accessCode = ''; saved = {};
       const inp = document.getElementById('access-code-input');
       inp.value = ''; inp.type = 'password';
       document.getElementById('toggle-code-visibility').textContent = 'إظهار';
@@ -1427,8 +1467,11 @@
     }));
 
     document.getElementById('coach-search-input').addEventListener('input', renderCoachDashboard);
-    document.getElementById('reminder-time-input').addEventListener('change', function () {
-      localStorage.setItem(REMINDER_TIME_KEY, this.value || '20:00');
+    document.getElementById('reminder-time-input').addEventListener('change', async function () {
+      const time = this.value || '20:00';
+      const { error } = await db.rpc('set_reminder', { p_code: accessCode, p_time: time });
+      if (error) { showToast('فشل الحفظ'); return; }
+      reminderTime = time;
       showToast('تم حفظ وقت التذكير');
     });
     document.querySelectorAll('.filter-pill').forEach(btn => btn.addEventListener('click', () => {
@@ -1447,10 +1490,13 @@
       ['daily-digest-modal', 'smart-summary-modal'].forEach(id => document.getElementById(id).classList.add('hidden'));
       document.getElementById('change-code-modal').classList.remove('hidden');
     });
-    document.getElementById('save-coach-code-btn').addEventListener('click', () => {
+    document.getElementById('save-coach-code-btn').addEventListener('click', async () => {
       const next = document.getElementById('new-coach-code-input').value.trim().toUpperCase();
       if (!next) return;
-      localStorage.setItem(COACH_CODE_KEY, next);
+      if (next.length < 8) { showToast('الكود لازم 8 حروف على الأقل'); return; }
+      const { error } = await db.rpc('change_coach_code', { p_code: accessCode, p_new: next });
+      if (error) { showToast('فشل تغيير الكود'); return; }
+      accessCode = next;
       closeCoachModals(); showToast('تم تغيير كود الإدارة');
     });
 
@@ -1508,6 +1554,7 @@
       const startDate = document.getElementById('new-client-start').value || addDaysISO(0);
       const endDate = document.getElementById('new-client-end').value || addDaysISO(30);
       if (!name || !code) return;
+      if (clients.some(x => x.code.toUpperCase() === code)) { showToast('هذا الكود مستخدم'); return; }
 
       const nc = {
         id: uid('c'), name, code, phone, subType, package: pkg, splitName: subType === 'diet' ? 'دايت فقط' : tpl,
@@ -1564,7 +1611,6 @@
       renderCoachDashboard(); showView('coach-dashboard-view');
     });
 
-    loadData();
     updateTimerUI();
     showView('login-view');
   </script>
